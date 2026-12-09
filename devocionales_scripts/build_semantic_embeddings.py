@@ -47,18 +47,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from semantic_search_service.config import settings
+from semantic_search_service.corpus import iter_devotionals
 
-# Matches both the standard Devocional_year_{year}_{lang}_{version}.json
-# naming and the bare Devocional_year_{year}.json form — the latter is a
-# legacy holdover (predates the _{lang}_{version} suffix convention) that
-# is still index.json's canonical source for es/RVR1960. A prior version
-# of this pattern required the suffix, which silently dropped RVR1960
-# (730 entries) from every embedding build, e5-small and bge-m3 alike —
-# language/version are now read from each entry's own fields (already
-# present and correct in every file, suffixed or not) instead of being
-# inferred from the filename, so this covers both forms without a
-# special case.
-FILE_PATTERN = re.compile(r"^Devocional_year_\d{4}(?:_[a-z]+_.+)?\.json$")
 MODEL_NAME = "intfloat/multilingual-e5-small"
 
 # bge-m3 needs no "passage: " prefix (unlike e5-small/e5-base) — see PR #118's
@@ -89,35 +79,30 @@ def load_entries(
     include_reflexion=True, include_para_meditar=True, languages=None, versions=None, strip_arabic=False
 ):
     entries = []
-    for path in sorted(ROOT.glob("Devocional_year_*.json")):
-        if not FILE_PATTERN.match(path.name):
+    for date, entry in iter_devotionals(ROOT):
+        lang = entry["language"]
+        if languages is not None and lang not in languages:
             continue
-        data = json.loads(path.read_text(encoding="utf-8"))
-        for lang, day_map in data["data"].items():
-            if languages is not None and lang not in languages:
-                continue
-            for date, day_entries in day_map.items():
-                for entry in day_entries:
-                    if versions is not None and entry["version"] not in versions:
-                        continue
-                    fields = ("versiculo", "reflexion") if include_reflexion else ("versiculo",)
-                    parts = [entry[field] for field in fields if entry.get(field)]
-                    if include_para_meditar:
-                        for meditar in entry.get("para_meditar") or []:
-                            if meditar.get("texto"):
-                                parts.append(meditar["texto"])
-                    text = " ".join(parts)
-                    if strip_arabic and lang == "ar":
-                        text = strip_arabic_diacritics(text)
-                    entries.append(
-                        {
-                            "id": entry["id"],
-                            "language": entry["language"],
-                            "version": entry["version"],
-                            "date": date,
-                            "text": text,
-                        }
-                    )
+        if versions is not None and entry["version"] not in versions:
+            continue
+        fields = ("versiculo", "reflexion") if include_reflexion else ("versiculo",)
+        parts = [entry[field] for field in fields if entry.get(field)]
+        if include_para_meditar:
+            for meditar in entry.get("para_meditar") or []:
+                if meditar.get("texto"):
+                    parts.append(meditar["texto"])
+        text = " ".join(parts)
+        if strip_arabic and lang == "ar":
+            text = strip_arabic_diacritics(text)
+        entries.append(
+            {
+                "id": entry["id"],
+                "language": entry["language"],
+                "version": entry["version"],
+                "date": date,
+                "text": text,
+            }
+        )
     return entries
 
 

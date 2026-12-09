@@ -26,14 +26,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--id", required=True)
     parser.add_argument("--top", type=int, default=5)
-    parser.add_argument("--same-language", action="store_true")
     args = parser.parse_args()
 
     index = SearchIndex()
     source = index.entry(args.id)
     if source is None:
         raise SystemExit(f"id not found in manifest: {args.id}")
-    results = index.related(args.id, top_n=args.top, same_language=args.same_language)
+    results = index.related(args.id, top_n=args.top)
 
     print(f"Source: {source['id']} ({source['language']}, {source['version']}, {source['date']})")
     print(f"Top {len(results)} related entries:")
