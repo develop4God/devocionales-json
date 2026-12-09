@@ -97,7 +97,7 @@ class AskTestBase(unittest.TestCase):
         self.index = SearchIndex(index_dir)
         self.store = ContentStore(corpus)
         self.audit_path = tmp / "audit.jsonl"
-        self.settings = Settings(ask_model="claude-haiku-5-5", ask_max_tokens=1500, ask_top_k=3, audit_log_path=self.audit_path)
+        self.settings = Settings(ask_model="claude-haiku-5-5", ask_max_tokens=1500, ask_top_k=3, audit_log_path=self.audit_path, audit_hmac_key="test-key", ask_daily_budget_usd=1.0)
 
     def service(self, client, query_row=0):
         vector = self.index.vectors[query_row]
@@ -145,11 +145,19 @@ class PricingTests(unittest.TestCase):
 
 
 class AuditTests(unittest.TestCase):
-    def test_fingerprint_is_stable_and_does_not_contain_the_text(self):
-        a, b = query_fingerprint("estoy ansioso"), query_fingerprint("estoy ansioso")
+    def test_fingerprint_is_keyed_stable_and_does_not_contain_the_text(self):
+        a, b = query_fingerprint("estoy ansioso", "k1"), query_fingerprint("estoy ansioso", "k1")
         self.assertEqual(a, b)
         self.assertNotIn("ansioso", a)
-        self.assertNotEqual(a, query_fingerprint("otra cosa"))
+        self.assertNotEqual(a, query_fingerprint("otra cosa", "k1"))
+
+    def test_fingerprint_depends_on_the_secret_key_so_it_cannot_be_dictionary_attacked(self):
+        # An unkeyed hash of a short query like "ansiedad" can be reversed by hashing a word list.
+        self.assertNotEqual(query_fingerprint("ansiedad", "k1"), query_fingerprint("ansiedad", "k2"))
+
+    def test_no_key_means_no_fingerprint_rather_than_a_weak_one(self):
+        self.assertIsNone(query_fingerprint("ansiedad", None))
+        self.assertIsNone(query_fingerprint("ansiedad", ""))
 
     def test_record_appends_one_json_line_per_call_and_creates_the_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -160,6 +168,39 @@ class AuditTests(unittest.TestCase):
             lines = path.read_text(encoding="utf-8").splitlines()
             self.assertEqual([json.loads(line)["n"] for line in lines], [1, 2])
             self.assertTrue(all("timestamp" in json.loads(line) for line in lines))
+
+    def test_spent_today_sums_real_calls_only_and_ignores_dry_runs_other_days_and_bad_lines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audit.jsonl"
+            log = AuditLog(path)
+            log.record(status="ok", dry_run=False, cost_usd=0.25)
+            log.record(status="refused", dry_run=False, cost_usd=0.5)
+            log.record(status="dry_run", dry_run=True, cost_usd=99.0)
+            log.record(status="no_sources", dry_run=False, cost_usd=None)
+            with path.open("a", encoding="utf-8") as f:
+                f.write('{"timestamp": "2020-01-01T00:00:00+00:00", "dry_run": false, "cost_usd": 50}\n')
+                f.write("not json\n")
+            self.assertAlmostEqual(log.spent_today(), 0.75)
+
+    def test_spent_today_is_zero_when_the_log_does_not_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(AuditLog(Path(tmp) / "none.jsonl").spent_today(), 0.0)
+
+
+class SettingsGuardTests(unittest.TestCase):
+    def test_ask_is_off_by_default(self):
+        self.assertFalse(Settings().ask_enabled)
+
+    def test_enabling_ask_without_a_token_fails_at_startup_not_per_request(self):
+        with self.assertRaises(ValueError):
+            Settings(ask_enabled=True)
+        with self.assertRaises(ValueError):
+            Settings(ask_enabled=True, ask_api_token="")
+        self.assertTrue(Settings(ask_enabled=True, ask_api_token="secret").ask_enabled)
+
+    def test_daily_budget_must_be_positive(self):
+        with self.assertRaises(ValueError):
+            Settings(ask_daily_budget_usd=0)
 
 
 class AskHappyPathTests(AskTestBase):
@@ -274,6 +315,39 @@ class AskFailureModeTests(AskTestBase):
             self.service(FakeClient(error=TypeError("unexpected keyword argument"))).ask("tengo miedo", "es")
 
 
+class AskDailyBudgetTests(AskTestBase):
+    def test_spend_is_capped_per_day_and_the_model_is_not_called_once_it_is_reached(self):
+        self.settings = Settings(
+            ask_model="claude-haiku-5-5", audit_log_path=self.audit_path, ask_daily_budget_usd=0.0002, audit_hmac_key="k"
+        )
+        client = FakeClient()  # each call costs 0.00020 (1000 in + 200 out tokens on haiku)
+        service = self.service(client)
+        self.assertEqual(service.ask("tengo miedo", "es")["status"], "ok")
+        with self.assertRaises(AskUnavailableError):
+            service.ask("tengo miedo", "es")
+        self.assertEqual(len(client.create_calls), 1)
+        self.assertEqual(self.audit_records()[-1]["status"], "budget_exhausted")
+
+    def test_budget_is_seeded_from_todays_audit_log_so_a_restart_does_not_reset_it(self):
+        AuditLog(self.audit_path).record(status="ok", dry_run=False, cost_usd=5.0)
+        client = FakeClient()
+        with self.assertRaises(AskUnavailableError):
+            self.service(client).ask("tengo miedo", "es")
+        self.assertEqual(client.create_calls, [])
+
+    def test_dry_run_is_allowed_even_when_the_budget_is_exhausted_because_it_costs_nothing(self):
+        AuditLog(self.audit_path).record(status="ok", dry_run=False, cost_usd=5.0)
+        client = FakeClient()
+        self.assertEqual(self.service(client).ask("tengo miedo", "es", dry_run=True)["status"], "dry_run")
+
+
+class AskConfigGuardTests(AskTestBase):
+    def test_a_model_without_pricing_is_refused_because_the_budget_could_not_be_enforced(self):
+        self.settings = Settings(ask_model="some-future-model", audit_log_path=self.audit_path)
+        with self.assertRaisesRegex(ValueError, "pricing"):
+            self.service(FakeClient())
+
+
 class AskInputValidationTests(AskTestBase):
     def test_blank_query_unknown_language_and_bad_top_k_are_rejected_before_any_call(self):
         client = FakeClient()
@@ -307,12 +381,17 @@ class AskDryRunAndAuditTests(AskTestBase):
         self.assertEqual(record["request_id"], "req_test123")
         self.assertEqual(record["model"], "claude-haiku-5-5")
         self.assertEqual(record["language"], "es")
-        self.assertEqual(record["query_fingerprint"], query_fingerprint("mi secreto personal"))
+        self.assertEqual(record["query_fingerprint"], query_fingerprint("mi secreto personal", "test-key"))
         self.assertEqual(record["retrieved_ids"], [s["id"] for s in result["sources"]])
         self.assertEqual(record["cited_ids"], result["citations"])
         self.assertEqual(record["input_tokens"], 1000)
         self.assertEqual(record["status"], "ok")
         self.assertNotIn("secreto", json.dumps(record))
+
+    def test_without_an_hmac_key_the_audit_record_has_no_fingerprint(self):
+        self.settings = Settings(ask_model="claude-haiku-5-5", audit_log_path=self.audit_path)
+        self.service(FakeClient()).ask("mi secreto personal", "es")
+        self.assertIsNone(self.audit_records()[0]["query_fingerprint"])
 
     def test_refused_and_failed_calls_are_audited_too(self):
         self.service(FakeClient(stop_reason="refusal")).ask("tengo miedo", "es")
@@ -320,7 +399,9 @@ class AskDryRunAndAuditTests(AskTestBase):
 
 
 class AskApiTests(AskTestBase):
-    """POST /ask: request validation, status mapping and response shape."""
+    """POST /ask: access control, request validation, status mapping and response shape."""
+
+    TOKEN = "test-token"
 
     def setUp(self):
         super().setUp()
@@ -330,12 +411,38 @@ class AskApiTests(AskTestBase):
 
         self.api = api
         self.client = TestClient(api.app)
+        self.enabled = Settings(ask_enabled=True, ask_api_token=self.TOKEN)
 
-    def _post(self, client=None, **body):
+    def _post(self, client=None, *, headers=None, enabled=True, **body):
         service = self.service(client or FakeClient({"answer": "God is near.", "cited": [1], "urgent_support": False}))
         payload = {"query": "tengo miedo", "language": "es", **body}
-        with patch.object(self.api, "get_ask_service", return_value=service):
-            return self.client.post("/ask", json=payload)
+        headers = {"Authorization": f"Bearer {self.TOKEN}"} if headers is None else headers
+        with (
+            patch.object(self.api, "get_ask_service", return_value=service),
+            patch.object(self.api, "settings", self.enabled if enabled else Settings()),
+        ):
+            return self.client.post("/ask", json=payload, headers=headers)
+
+    def test_ask_is_not_found_when_disabled_even_with_a_valid_token(self):
+        self.assertEqual(self._post(enabled=False).status_code, 404)
+
+    def test_missing_or_wrong_token_is_rejected_before_any_model_call(self):
+        client = FakeClient()
+        for name, headers in {
+            "none": {},
+            "wrong": {"Authorization": "Bearer nope"},
+            "no scheme": {"Authorization": self.TOKEN},
+            "empty bearer": {"Authorization": "Bearer "},
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self._post(client, headers=headers).status_code, 401)
+        self.assertEqual(client.create_calls, [])
+
+    def test_search_stays_public_when_ask_is_enabled(self):
+        # /search is free and read-only; only /ask spends money.
+        with patch.object(self.api, "settings", self.enabled):
+            response = self.client.post("/search", json={"query": "hola", "language": "xx"})
+        self.assertEqual(response.status_code, 422)
 
     def test_returns_answer_citations_sources_and_cost(self):
         response = self._post()
@@ -366,10 +473,14 @@ class AskApiTests(AskTestBase):
             "unknown language": {"query": "hola", "language": "xx"},
         }
         service = self.service(FakeClient())
-        with patch.object(self.api, "get_ask_service", return_value=service):
+        headers = {"Authorization": f"Bearer {self.TOKEN}"}
+        with (
+            patch.object(self.api, "get_ask_service", return_value=service),
+            patch.object(self.api, "settings", self.enabled),
+        ):
             for name, payload in cases.items():
                 with self.subTest(name):
-                    self.assertEqual(self.client.post("/ask", json=payload).status_code, 422)
+                    self.assertEqual(self.client.post("/ask", json=payload, headers=headers).status_code, 422)
 
     def test_model_unavailable_maps_to_503(self):
         error = anthropic.APIConnectionError(request=httpx2.Request("POST", "http://example.invalid"))

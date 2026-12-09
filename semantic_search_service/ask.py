@@ -4,6 +4,9 @@ embedder and the audit log are injected, so the whole path is testable without t
 network or the embedding model.
 """
 
+import threading
+from datetime import UTC, datetime
+
 import anthropic
 from pydantic import BaseModel, ValidationError
 
@@ -54,6 +57,29 @@ class AskService:
         self.embed_fn = embed_fn
         self.settings = settings
         self.audit = audit
+        if estimate_cost(settings.ask_model, 1, 1) is None:
+            # Without a price the daily budget could not be enforced, so refuse to run.
+            raise ValueError(f"no pricing for model {settings.ask_model!r}; add it to pricing.PRICES")
+        self._lock = threading.Lock()
+        self._spend_day = None
+        self._spent = 0.0
+
+    def _fingerprint(self, query):
+        key = self.settings.audit_hmac_key
+        return query_fingerprint(query, key.get_secret_value() if key else None)
+
+    def _spent_today(self):
+        """Today's spend, seeded from the audit log so a restart does not reset the cap."""
+        today = datetime.now(UTC).date()
+        with self._lock:
+            if self._spend_day != today:
+                self._spend_day, self._spent = today, self.audit.spent_today()
+            return self._spent
+
+    def _add_spend(self, cost):
+        if cost:
+            with self._lock:
+                self._spent += cost
 
     def ask(self, query, language, top_k=None, dry_run=False):
         top_k = self.settings.ask_top_k if top_k is None else top_k
@@ -84,6 +110,17 @@ class AskService:
             }
             return self._finish(query, base, status="dry_run", dry_run=True, estimate=estimate)
 
+        if self._spent_today() >= self.settings.ask_daily_budget_usd:
+            self.audit.record(
+                status="budget_exhausted",
+                dry_run=False,
+                model=self.settings.ask_model,
+                language=language,
+                query_fingerprint=self._fingerprint(query),
+                retrieved_ids=[s["id"] for s in sources],
+            )
+            raise AskUnavailableError("daily budget reached")
+
         try:
             response = self.client.messages.create(
                 **request, output_config={"format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}}
@@ -96,7 +133,7 @@ class AskService:
                 error=type(error).__name__,
                 model=self.settings.ask_model,
                 language=language,
-                query_fingerprint=query_fingerprint(query),
+                query_fingerprint=self._fingerprint(query),
                 retrieved_ids=[s["id"] for s in sources],
                 dry_run=False,
             )
@@ -158,12 +195,14 @@ class AskService:
         if usage:
             result["cost_usd"] = estimate_cost(base["model"], usage["input_tokens"], usage["output_tokens"])
 
+        if not dry_run:
+            self._add_spend(result["cost_usd"])
         self.audit.record(
             status=status,
             dry_run=dry_run,
             model=base["model"],
             language=base["language"],
-            query_fingerprint=query_fingerprint(query),
+            query_fingerprint=self._fingerprint(query),
             request_id=result["request_id"],
             retrieved_ids=[s["id"] for s in base["sources"]],
             cited_ids=result["citations"],

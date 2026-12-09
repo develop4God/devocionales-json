@@ -5,6 +5,11 @@ brute-force search and its own copy of the bge-m3 model.
 Run locally:
     uv run uvicorn semantic_search_service.api:app --reload
 
+/ask spends money, so it is off unless SEMANTIC_SEARCH_ASK_ENABLED=true, then needs
+SEMANTIC_SEARCH_ASK_API_TOKEN (sent as "Authorization: Bearer <token>"), stops at
+SEMANTIC_SEARCH_ASK_DAILY_BUDGET_USD, and writes a keyed audit fingerprint only when
+SEMANTIC_SEARCH_AUDIT_HMAC_KEY is set. Put per-client rate limiting at the reverse proxy.
+
 Endpoints:
     POST /ask           {"query": str, "language": str, "top_k": 1..10, "dry_run": bool}
                                                                         -> {status, answer, citations, grounded,
@@ -17,10 +22,11 @@ Endpoints:
     GET  /manifest/version                                                 -> {version, count}
 """
 
+import hmac
 from contextlib import asynccontextmanager
 
 import anthropic
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from semantic_search_service.ask import (
@@ -163,7 +169,17 @@ class AskResponse(BaseModel):
     estimate: dict | None
 
 
-@app.post("/ask", response_model=AskResponse)
+def require_ask_access(authorization: str | None = Header(default=None)):
+    """/ask spends money: 404 while disabled, and a bearer token (constant-time compared) once enabled."""
+    if not settings.ask_enabled:
+        raise HTTPException(status_code=404)
+    scheme, _, supplied = (authorization or "").partition(" ")
+    expected = settings.ask_api_token.get_secret_value()
+    if scheme.lower() != "bearer" or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="invalid or missing token", headers={"WWW-Authenticate": "Bearer"})
+
+
+@app.post("/ask", response_model=AskResponse, dependencies=[Depends(require_ask_access)])
 def ask(request: AskRequest):
     try:
         return get_ask_service().ask(request.query, request.language, top_k=request.top_k, dry_run=request.dry_run)
