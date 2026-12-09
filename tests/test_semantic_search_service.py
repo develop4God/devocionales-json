@@ -67,6 +67,57 @@ class SearchChatCliTests(unittest.TestCase):
         self.assertIn("--language", result.stderr)
 
 
+@unittest.skipUnless(DATA_DIR.exists(), f"committed embeddings not found at {DATA_DIR}")
+class ApiStartupTests(unittest.TestCase):
+    """The index and content store are built at startup, so a corrupt corpus fails
+    the deploy instead of the first user request."""
+
+    def setUp(self):
+        from semantic_search_service import api as api_module
+
+        self.api = api_module
+        self.addCleanup(setattr, api_module, "_store", None)
+        api_module._store = None
+
+    def test_startup_builds_the_content_store(self):
+        from fastapi.testclient import TestClient
+
+        with TestClient(self.api.app):
+            self.assertIsNotNone(self.api._store)
+
+    def test_startup_fails_loudly_when_the_corpus_is_corrupt(self):
+        from fastapi.testclient import TestClient
+
+        with (
+            patch.object(self.api, "ContentStore", side_effect=ValueError("duplicate id")),
+            self.assertRaises(ValueError),
+            TestClient(self.api.app),
+        ):
+            pass
+
+
+class PerLanguageMatrixTests(unittest.TestCase):
+    def _index(self, tmp, languages):
+        manifest = [{"id": f"id{i}", "language": lang, "version": "V", "date": "2026-01-01"} for i, lang in enumerate(languages)]
+        (Path(tmp) / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        np.eye(len(manifest), DIM, dtype="<f4").tofile(Path(tmp) / "embeddings.bin")
+        return SearchIndex(tmp)
+
+    def test_contiguous_language_block_is_a_view_not_a_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            index = self._index(tmp, ["es", "es", "pt", "pt"])
+            self.assertTrue(np.shares_memory(index._vectors_by_language["pt"], index.vectors))
+
+    def test_non_contiguous_language_still_ranks_correctly(self):
+        # Mirrors the real manifest, where es/RVR1960 is appended after the other languages.
+        with tempfile.TemporaryDirectory() as tmp:
+            index = self._index(tmp, ["es", "pt", "es"])
+            query = index.vectors[2]
+            results = index.search(query, language="es", top_n=5)
+            self.assertEqual([rid for rid, _ in results], ["id2", "id0"])
+            self.assertEqual([rid for rid, _ in index.search(query, language="pt", top_n=5)], ["id1"])
+
+
 class DuplicateIdGuardTests(unittest.TestCase):
     """id_to_row is keyed by id alone, so a duplicate id would silently map to the
     last row (possibly another language's text). Loading must fail loudly instead."""
@@ -227,11 +278,20 @@ class SearchContentApiTests(unittest.TestCase):
             results = self._post(top_n=5).json()
         self.assertNotIn(self.sample["id"], [r["id"] for r in results])
         self.assertTrue(all(r["versiculo"] for r in results))
+        # Dropped hits are backfilled from lower ranks, so the client still gets top_n rows.
+        self.assertEqual(len(results), 5)
 
     def test_top_n_out_of_range_is_rejected(self):
         for bad in (0, -1, 1000):
             with self.subTest(top_n=bad):
                 self.assertEqual(self._post(top_n=bad).status_code, 422)
+
+    def test_related_top_n_out_of_range_is_rejected(self):
+        for bad in (0, -1, 1000):
+            with self.subTest(top_n=bad):
+                response = self.client.get(f"/related/{self.sample['id']}", params={"top_n": bad})
+                self.assertEqual(response.status_code, 422)
+        self.assertEqual(self.client.get(f"/related/{self.sample['id']}", params={"top_n": 5}).status_code, 200)
 
     def test_blank_query_is_rejected(self):
         for bad in ("", "   "):

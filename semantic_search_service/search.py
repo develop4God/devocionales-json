@@ -45,10 +45,18 @@ class SearchIndex:
         for i, entry in enumerate(self.manifest):
             rows_by_language.setdefault(entry["language"], []).append(i)
         self._rows_by_language = {lang: np.array(rows) for lang, rows in rows_by_language.items()}
-        # One contiguous matrix per language, built once: slicing self.vectors[rows] per query
-        # would copy the whole language block on every call.
-        self._vectors_by_language = {lang: self.vectors[rows] for lang, rows in self._rows_by_language.items()}
+        # One matrix per language, built once. A language whose rows are contiguous in the
+        # manifest gets a zero-copy view; otherwise (e.g. es, whose RVR1960 rows are appended
+        # at the end) it is copied once at load, never per query.
+        self._vectors_by_language = {
+            lang: self._block(rows) for lang, rows in self._rows_by_language.items()
+        }
         self.languages = sorted(self._rows_by_language)
+
+    def _block(self, rows):
+        if rows[-1] - rows[0] + 1 == len(rows):
+            return self.vectors[rows[0] : rows[-1] + 1]
+        return self.vectors[rows]
 
     def __len__(self):
         return len(self.manifest)

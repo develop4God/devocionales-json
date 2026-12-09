@@ -111,6 +111,17 @@ class GroundTruthLoaderTests(unittest.TestCase):
                 self.assertEqual(found, {"single", "multi"})
 
 
+class SingleSourceGroundTruthTests(unittest.TestCase):
+    def test_test_suite_and_eval_share_one_ground_truth(self):
+        from semantic_search_service import eval_ground_truth
+        from tests.test_semantic_embeddings import TestSemanticRelevance
+
+        self.assertIs(TestSemanticRelevance.TOPIC_GROUND_TRUTH, eval_ground_truth.TOPIC_GROUND_TRUTH)
+        self.assertIs(
+            TestSemanticRelevance.MULTILINGUAL_TOPIC_GROUND_TRUTH, eval_ground_truth.MULTILINGUAL_TOPIC_GROUND_TRUTH
+        )
+
+
 @unittest.skipUnless(BASELINE_PATH.exists(), "baseline not generated yet")
 class CommittedBaselineTests(unittest.TestCase):
     def test_baseline_describes_the_committed_embeddings(self):

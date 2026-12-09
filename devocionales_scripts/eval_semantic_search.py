@@ -1,5 +1,5 @@
 """Record the semantic search retrieval baseline: runs the repo's existing
-tag-verified ground-truth queries (tests/test_semantic_embeddings.py) through
+tag-verified ground-truth queries (semantic_search_service/eval_ground_truth.py) through
 the real search path (embed -> SearchIndex.search, language-restricted) and
 reports hit@k / MRR per language.
 
@@ -28,7 +28,7 @@ ENGLISH = "en"
 
 def load_ground_truth():
     """Flatten the test suite's ground truth into [{language, topic, style, text, relevant_ids}]."""
-    from tests.test_semantic_embeddings import TestSemanticRelevance as source
+    from semantic_search_service import eval_ground_truth as source
 
     queries = []
     for topic, spec in source.TOPIC_GROUND_TRUTH.items():

@@ -13,14 +13,28 @@ Endpoints:
     GET  /manifest/version                                                 -> {version, count}
 """
 
-from fastapi import FastAPI, HTTPException
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
 from semantic_search_service.content_store import ContentStore
 from semantic_search_service.embed import embed
 from semantic_search_service.search import SearchIndex
 
-app = FastAPI(title="Devocionales Semantic Search")
+MAX_TOP_N = 50
+BACKFILL = 10  # extra hits fetched so hits dropped for missing content can be replaced
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    """Build the index and content store at startup: a corrupt corpus must fail the deploy, not the first user request."""
+    get_index()
+    get_store()
+    yield
+
+
+app = FastAPI(title="Devocionales Semantic Search", lifespan=lifespan)
 _index = None
 _store = None
 
@@ -43,7 +57,7 @@ def get_store():
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1)
     language: str
-    top_n: int = Field(default=10, ge=1, le=50)
+    top_n: int = Field(default=10, ge=1, le=MAX_TOP_N)
 
     @field_validator("query")
     @classmethod
@@ -75,12 +89,12 @@ def search(request: SearchRequest):
     if request.language not in index.languages:
         raise HTTPException(status_code=422, detail=f"unknown language {request.language!r}; expected one of {index.languages}")
     query_vector = embed(request.query)
-    hits = index.search(query_vector, language=request.language, top_n=request.top_n)
-    return get_store().attach(hits, request.language)
+    hits = index.search(query_vector, language=request.language, top_n=request.top_n + BACKFILL)
+    return get_store().attach(hits, request.language, limit=request.top_n)
 
 
 @app.get("/related/{entry_id}", response_model=list[RelatedResult])
-def related(entry_id: str, top_n: int = 5):
+def related(entry_id: str, top_n: int = Query(5, ge=1, le=MAX_TOP_N)):
     index = get_index()
     try:
         results = index.related(entry_id, top_n=top_n)

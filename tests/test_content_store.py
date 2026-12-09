@@ -144,6 +144,15 @@ class FixtureCorpusTests(unittest.TestCase):
             results = ContentStore(self.root).attach([("ghost", 0.9), ("a1", 0.5)], "en")
         self.assertEqual([r["id"] for r in results], ["a1"])
 
+    def test_attach_limit_stops_after_enough_records_and_skips_dropped_hits(self):
+        _write_year_file(
+            self.root, "Devocional_year_2026_en_NIV.json", "en",
+            {"2026-01-01": [_entry("a1"), _entry("a2"), _entry("a3")]},
+        )
+        hits = [("ghost", 0.9), ("a1", 0.8), ("a2", 0.7), ("a3", 0.6)]
+        results = ContentStore(self.root).attach(hits, "en", limit=2)
+        self.assertEqual([r["id"] for r in results], ["a1", "a2"])
+
     def test_attach_does_not_cross_languages(self):
         _write_year_file(self.root, "Devocional_year_2027_es_NVI.json", "es", {"2027-08-03": [_entry("x", "es", "NVI", versiculo="es")]})
         _write_year_file(self.root, "Devocional_year_2027_pt_NVI.json", "pt", {"2027-08-03": [_entry("x", "pt", "NVI", versiculo="pt")]})

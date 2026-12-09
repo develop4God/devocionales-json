@@ -47,15 +47,19 @@ class ContentStore:
         """
         return self._records.get((language, entry_id))
 
-    def attach(self, hits, language):
+    def attach(self, hits, language, limit=None):
         """Join search hits [(id, score), ...] with their content, preserving rank order.
 
         A hit with no content (manifest ahead of the corpus, or a removed
         devotional) is dropped with a warning: a result with no text is
-        useless to a reader and misleading to an LLM prompt.
+        useless to a reader and misleading to an LLM prompt. `limit` stops
+        after that many records, so callers can over-fetch hits to backfill
+        dropped ones.
         """
         results = []
         for entry_id, score in hits:
+            if limit is not None and len(results) >= limit:
+                break
             record = self.get(entry_id, language)
             if record is None:
                 logger.warning("search hit %r (%s) has no content in the corpus; dropped", entry_id, language)
