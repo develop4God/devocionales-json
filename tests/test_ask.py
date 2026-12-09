@@ -7,6 +7,7 @@ runs on a tiny real corpus + index built in a temp dir.
 import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -73,6 +74,25 @@ class FakeClient:
         self.count_calls = []
         self.count_tokens_result = 777
         self.messages = FakeMessages(self)
+
+
+class GatedClient(FakeClient):
+    """create() blocks until released, so several requests are provably in flight at once."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.in_flight = []  # calls that reached the model, recorded before the gate blocks
+        inner = self.messages.create
+
+        def gated_create(**call):
+            self.in_flight.append(call)
+            self.entered.set()
+            self.release.wait(timeout=10)
+            return inner(**call)
+
+        self.messages.create = gated_create
 
 
 class AskTestBase(unittest.TestCase):
@@ -316,11 +336,23 @@ class AskFailureModeTests(AskTestBase):
 
 
 class AskDailyBudgetTests(AskTestBase):
+    def _worst_case(self, client):
+        """The cost the service reserves per call: prompt bytes (>= tokens) in, max_tokens out."""
+        call = client.create_calls[0]
+        prompt_bytes = len(call["system"].encode()) + len(call["messages"][0]["content"].encode())
+        return estimate_cost(call["model"], prompt_bytes, call["max_tokens"])
+
+    def _learn_worst_case(self):
+        self.settings.ask_daily_budget_usd = 10.0
+        client = FakeClient()
+        self.service(client).ask("tengo miedo", "es")
+        self.audit_path.unlink()  # forget that learning call's spend
+        return self._worst_case(client)
+
     def test_spend_is_capped_per_day_and_the_model_is_not_called_once_it_is_reached(self):
-        self.settings = Settings(
-            ask_model="claude-haiku-5-5", audit_log_path=self.audit_path, ask_daily_budget_usd=0.0002, audit_hmac_key="k"
-        )
-        client = FakeClient()  # each call costs 0.00020 (1000 in + 200 out tokens on haiku)
+        worst = self._learn_worst_case()
+        self.settings.ask_daily_budget_usd = worst + 0.0001  # room for one call; the real cost (0.0002) then exhausts it
+        client = FakeClient()
         service = self.service(client)
         self.assertEqual(service.ask("tengo miedo", "es")["status"], "ok")
         with self.assertRaises(AskUnavailableError):
@@ -328,8 +360,45 @@ class AskDailyBudgetTests(AskTestBase):
         self.assertEqual(len(client.create_calls), 1)
         self.assertEqual(self.audit_records()[-1]["status"], "budget_exhausted")
 
+    def test_concurrent_requests_cannot_overshoot_the_budget(self):
+        # Check-then-spend would let every in-flight request pass the check before any spend is recorded.
+        worst = self._learn_worst_case()
+        self.settings.ask_daily_budget_usd = worst * 1.5  # worst-case room for exactly one call
+        client = GatedClient()
+        service = self.service(client)
+        outcomes = []
+
+        def run():
+            try:
+                outcomes.append(service.ask("tengo miedo", "es")["status"])
+            except AskUnavailableError:
+                outcomes.append("budget")
+
+        first = threading.Thread(target=run)
+        first.start()
+        self.assertTrue(client.entered.wait(timeout=10))
+        others = [threading.Thread(target=run) for _ in range(4)]
+        for thread in others:
+            thread.start()
+        for thread in others:
+            thread.join(timeout=10)
+        self.assertEqual(len(client.in_flight), 1, "later requests must be refused while the first is in flight")
+        client.release.set()
+        first.join(timeout=10)
+        self.assertEqual(sorted(outcomes), ["budget"] * 4 + ["ok"])
+
+    def test_a_failed_call_releases_its_reservation(self):
+        worst = self._learn_worst_case()
+        self.settings.ask_daily_budget_usd = worst * 1.5
+        error = anthropic.APIConnectionError(request=httpx2.Request("POST", "http://example.invalid"))
+        with self.assertRaises(AskUnavailableError):
+            self.service(FakeClient(error=error)).ask("tengo miedo", "es")
+        # nothing was billed, so the whole budget must still be available
+        self.assertEqual(self.service(FakeClient()).ask("tengo miedo", "es")["status"], "ok")
+
     def test_budget_is_seeded_from_todays_audit_log_so_a_restart_does_not_reset_it(self):
         AuditLog(self.audit_path).record(status="ok", dry_run=False, cost_usd=5.0)
+        self.settings.ask_daily_budget_usd = 1.0
         client = FakeClient()
         with self.assertRaises(AskUnavailableError):
             self.service(client).ask("tengo miedo", "es")

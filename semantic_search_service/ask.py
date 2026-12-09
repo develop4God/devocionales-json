@@ -62,19 +62,38 @@ class AskService:
             raise ValueError(f"no pricing for model {settings.ask_model!r}; add it to pricing.PRICES")
         self._lock = threading.Lock()
         self._spend_day = None
-        self._spent = 0.0
+        self._spent = 0.0  # real spend today (seeded from the audit log)
+        self._reserved = 0.0  # worst-case cost of calls currently in flight
 
     def _fingerprint(self, query):
         key = self.settings.audit_hmac_key
         return query_fingerprint(query, key.get_secret_value() if key else None)
 
-    def _spent_today(self):
-        """Today's spend, seeded from the audit log so a restart does not reset the cap."""
+    def _worst_case_cost(self, request):
+        """Upper bound for one call: every prompt byte as a token (a token is at least one byte) plus max_tokens out."""
+        prompt_bytes = len(request["system"].encode("utf-8")) + sum(
+            len(message["content"].encode("utf-8")) for message in request["messages"]
+        )
+        return estimate_cost(request["model"], prompt_bytes, request["max_tokens"])
+
+    def _reserve(self, amount):
+        """Atomically check the daily budget and hold `amount` of it for an in-flight call.
+
+        Checking spend and recording it in two steps would let concurrent requests all pass
+        the check before any spend is recorded, so the check and the hold happen under one lock.
+        """
         today = datetime.now(UTC).date()
         with self._lock:
-            if self._spend_day != today:
+            if self._spend_day != today:  # first call, or a new UTC day: reseed from the audit log
                 self._spend_day, self._spent = today, self.audit.spent_today()
-            return self._spent
+            if self._spent + self._reserved + amount > self.settings.ask_daily_budget_usd:
+                return False
+            self._reserved += amount
+            return True
+
+    def _release(self, amount):
+        with self._lock:
+            self._reserved -= amount
 
     def _add_spend(self, cost):
         if cost:
@@ -110,7 +129,8 @@ class AskService:
             }
             return self._finish(query, base, status="dry_run", dry_run=True, estimate=estimate)
 
-        if self._spent_today() >= self.settings.ask_daily_budget_usd:
+        worst_case = self._worst_case_cost(request)
+        if not self._reserve(worst_case):
             self.audit.record(
                 status="budget_exhausted",
                 dry_run=False,
@@ -122,24 +142,27 @@ class AskService:
             raise AskUnavailableError("daily budget reached")
 
         try:
-            response = self.client.messages.create(
-                **request, output_config={"format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}}
-            )
-        except (anthropic.APIError, TypeError) as error:
-            if isinstance(error, TypeError) and not _is_missing_credentials(error):
-                raise
-            self.audit.record(
-                status="error",
-                error=type(error).__name__,
-                model=self.settings.ask_model,
-                language=language,
-                query_fingerprint=self._fingerprint(query),
-                retrieved_ids=[s["id"] for s in sources],
-                dry_run=False,
-            )
-            raise AskUnavailableError(f"model call failed: {type(error).__name__}") from error
+            try:
+                response = self.client.messages.create(
+                    **request, output_config={"format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}}
+                )
+            except (anthropic.APIError, TypeError) as error:
+                if isinstance(error, TypeError) and not _is_missing_credentials(error):
+                    raise
+                self.audit.record(
+                    status="error",
+                    error=type(error).__name__,
+                    model=self.settings.ask_model,
+                    language=language,
+                    query_fingerprint=self._fingerprint(query),
+                    retrieved_ids=[s["id"] for s in sources],
+                    dry_run=False,
+                )
+                raise AskUnavailableError(f"model call failed: {type(error).__name__}") from error
 
-        return self._interpret(query, base, response)
+            return self._interpret(query, base, response)
+        finally:
+            self._release(worst_case)  # real spend, if any, was recorded by _finish
 
     def _validate(self, query, language, top_k):
         if not query or not query.strip():
