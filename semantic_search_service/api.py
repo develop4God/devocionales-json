@@ -6,6 +6,10 @@ Run locally:
     uv run uvicorn semantic_search_service.api:app --reload
 
 Endpoints:
+    POST /ask           {"query": str, "language": str, "top_k": 1..10, "dry_run": bool}
+                                                                        -> {status, answer, citations, grounded,
+                                                                            urgent_support, sources, usage, cost_usd,
+                                                                            request_id, estimate}
     POST /search        {"query": str, "language": str, "top_n": 1..50}  -> [{id, score, language, version, date,
                                                                        versiculo, reflexion, para_meditar,
                                                                        oracion, tags}]
@@ -15,9 +19,18 @@ Endpoints:
 
 from contextlib import asynccontextmanager
 
+import anthropic
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 
+from semantic_search_service.ask import (
+    MAX_QUERY_CHARS,
+    MAX_TOP_K,
+    AskService,
+    AskUnavailableError,
+)
+from semantic_search_service.audit import AuditLog
+from semantic_search_service.config import settings
 from semantic_search_service.content_store import ContentStore
 from semantic_search_service.embed import embed
 from semantic_search_service.search import SearchIndex
@@ -37,6 +50,7 @@ async def lifespan(_app):
 app = FastAPI(title="Devocionales Semantic Search", lifespan=lifespan)
 _index = None
 _store = None
+_ask_service = None
 
 
 def get_index():
@@ -54,17 +68,35 @@ def get_store():
     return _store
 
 
+def _reject_blank(value):
+    if not value.strip():
+        raise ValueError("query must not be blank")
+    return value
+
+
+def get_ask_service():
+    """One shared AskService. The Claude client resolves its own credentials
+    (ANTHROPIC_API_KEY or `ant auth login`) and is built lazily, so the rest of
+    the API works without them."""
+    global _ask_service
+    if _ask_service is None:
+        _ask_service = AskService(
+            index=get_index(),
+            store=get_store(),
+            client=anthropic.Anthropic(),
+            embed_fn=embed,
+            settings=settings,
+            audit=AuditLog(settings.audit_log_path),
+        )
+    return _ask_service
+
+
 class SearchRequest(BaseModel):
     query: str = Field(min_length=1)
     language: str
     top_n: int = Field(default=10, ge=1, le=MAX_TOP_N)
 
-    @field_validator("query")
-    @classmethod
-    def query_not_blank(cls, value):
-        if not value.strip():
-            raise ValueError("query must not be blank")
-        return value
+    _query_not_blank = field_validator("query")(_reject_blank)
 
 
 class RelatedResult(BaseModel):
@@ -107,3 +139,35 @@ def related(entry_id: str, top_n: int = Query(5, ge=1, le=MAX_TOP_N)):
 def manifest_version():
     index = get_index()
     return {"version": index.version, "count": len(index)}
+
+
+class AskRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
+    language: str
+    top_k: int | None = Field(default=None, ge=1, le=MAX_TOP_K)
+    dry_run: bool = False
+
+    _query_not_blank = field_validator("query")(_reject_blank)
+
+
+class AskResponse(BaseModel):
+    status: str
+    answer: str
+    citations: list[str]
+    grounded: bool
+    urgent_support: bool
+    sources: list[SearchResult]
+    usage: dict | None
+    cost_usd: float | None
+    request_id: str | None
+    estimate: dict | None
+
+
+@app.post("/ask", response_model=AskResponse)
+def ask(request: AskRequest):
+    try:
+        return get_ask_service().ask(request.query, request.language, top_k=request.top_k, dry_run=request.dry_run)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except AskUnavailableError as error:
+        raise HTTPException(status_code=503, detail="answer service unavailable") from error

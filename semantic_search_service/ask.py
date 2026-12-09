@@ -1,0 +1,175 @@
+"""RAG answer: retrieve the reader's language-restricted devotionals, ask Claude to answer
+from them only, validate the reply, and audit the call. The Claude client, the query
+embedder and the audit log are injected, so the whole path is testable without the
+network or the embedding model.
+"""
+
+import anthropic
+from pydantic import BaseModel, ValidationError
+
+from semantic_search_service.audit import query_fingerprint
+from semantic_search_service.pricing import estimate_cost
+from semantic_search_service.prompts import (
+    OUTPUT_SCHEMA,
+    SYSTEM_PROMPT,
+    build_user_prompt,
+)
+
+MAX_QUERY_CHARS = 2000
+MAX_TOP_K = 10
+BACKFILL = 10  # extra hits fetched so ones dropped for missing content can be replaced
+
+
+class AskUnavailableError(RuntimeError):
+    """The model service could not answer (network, rate limit, server error)."""
+
+
+def _is_missing_credentials(error):
+    # The SDK raises a bare TypeError, not an APIError, when no credentials are configured.
+    return isinstance(error, TypeError) and "authentication method" in str(error)
+
+
+class _ModelAnswer(BaseModel):
+    answer: str
+    cited: list[object]
+    urgent_support: bool
+
+
+def _valid_citations(cited, source_count):
+    """1-based passage numbers the model cited, keeping only real integers in range, once each."""
+    seen = []
+    for n in cited:
+        if isinstance(n, bool) or not isinstance(n, int):
+            continue
+        if 1 <= n <= source_count and n not in seen:
+            seen.append(n)
+    return seen
+
+
+class AskService:
+    def __init__(self, index, store, client, embed_fn, settings, audit):
+        self.index = index
+        self.store = store
+        self.client = client
+        self.embed_fn = embed_fn
+        self.settings = settings
+        self.audit = audit
+
+    def ask(self, query, language, top_k=None, dry_run=False):
+        top_k = self.settings.ask_top_k if top_k is None else top_k
+        self._validate(query, language, top_k)
+
+        hits = self.index.search(self.embed_fn(query), language=language, top_n=top_k + BACKFILL)
+        sources = self.store.attach(hits, language, limit=top_k)
+        base = {"language": language, "sources": sources, "model": self.settings.ask_model}
+
+        if not sources:
+            return self._finish(query, base, status="no_sources", dry_run=dry_run)
+
+        request = {
+            "model": self.settings.ask_model,
+            "max_tokens": self.settings.ask_max_tokens,
+            "system": SYSTEM_PROMPT,
+            "messages": [{"role": "user", "content": build_user_prompt(query, sources, language)}],
+        }
+
+        if dry_run:
+            counted = self.client.messages.count_tokens(
+                model=request["model"], system=request["system"], messages=request["messages"]
+            )
+            estimate = {
+                "input_tokens": counted.input_tokens,
+                "max_output_tokens": request["max_tokens"],
+                "max_cost_usd": estimate_cost(request["model"], counted.input_tokens, request["max_tokens"]),
+            }
+            return self._finish(query, base, status="dry_run", dry_run=True, estimate=estimate)
+
+        try:
+            response = self.client.messages.create(
+                **request, output_config={"format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}}
+            )
+        except (anthropic.APIError, TypeError) as error:
+            if isinstance(error, TypeError) and not _is_missing_credentials(error):
+                raise
+            self.audit.record(
+                status="error",
+                error=type(error).__name__,
+                model=self.settings.ask_model,
+                language=language,
+                query_fingerprint=query_fingerprint(query),
+                retrieved_ids=[s["id"] for s in sources],
+                dry_run=False,
+            )
+            raise AskUnavailableError(f"model call failed: {type(error).__name__}") from error
+
+        return self._interpret(query, base, response)
+
+    def _validate(self, query, language, top_k):
+        if not query or not query.strip():
+            raise ValueError("query must not be blank")
+        if len(query) > MAX_QUERY_CHARS:
+            raise ValueError(f"query is longer than {MAX_QUERY_CHARS} characters")
+        if language not in self.index.languages:
+            raise ValueError(f"unknown language {language!r}; expected one of {self.index.languages}")
+        if not 1 <= top_k <= MAX_TOP_K:
+            raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}")
+
+    def _interpret(self, query, base, response):
+        usage = {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}
+        extra = {"usage": usage, "request_id": response._request_id}
+
+        if response.stop_reason == "refusal":
+            return self._finish(query, base, status="refused", **extra)
+        if response.stop_reason == "max_tokens":
+            return self._finish(query, base, status="truncated", **extra)
+
+        text = next((block.text for block in response.content if block.type == "text"), "")
+        try:
+            parsed = _ModelAnswer.model_validate_json(text)
+        except ValidationError:
+            return self._finish(query, base, status="invalid_response", **extra)
+
+        numbers = _valid_citations(parsed.cited, len(base["sources"]))
+        return self._finish(
+            query,
+            base,
+            status="ok",
+            answer=parsed.answer,
+            citations=[base["sources"][n - 1]["id"] for n in numbers],
+            urgent_support=parsed.urgent_support,
+            **extra,
+        )
+
+    def _finish(self, query, base, status, dry_run=False, estimate=None, **fields):
+        usage = fields.get("usage")
+        result = {
+            "status": status,
+            "answer": "",
+            "citations": [],
+            "urgent_support": False,
+            "usage": usage,
+            "cost_usd": estimate_cost(base["model"], **usage) if usage else None,
+            "request_id": None,
+            "estimate": estimate,
+            **fields,
+            "sources": base["sources"],
+        }
+        result["grounded"] = bool(result["citations"])
+        if usage:
+            result["cost_usd"] = estimate_cost(base["model"], usage["input_tokens"], usage["output_tokens"])
+
+        self.audit.record(
+            status=status,
+            dry_run=dry_run,
+            model=base["model"],
+            language=base["language"],
+            query_fingerprint=query_fingerprint(query),
+            request_id=result["request_id"],
+            retrieved_ids=[s["id"] for s in base["sources"]],
+            cited_ids=result["citations"],
+            urgent_support=result["urgent_support"],
+            input_tokens=usage["input_tokens"] if usage else (estimate or {}).get("input_tokens"),
+            output_tokens=usage["output_tokens"] if usage else None,
+            cost_usd=result["cost_usd"] if usage else (estimate or {}).get("max_cost_usd"),
+        )
+        return result

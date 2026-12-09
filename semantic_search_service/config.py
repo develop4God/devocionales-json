@@ -17,5 +17,12 @@ class Settings(BaseSettings):
     data_dir: Path = ROOT / "semantic_search"
     model_name: str = "BAAI/bge-m3"
 
+    # /ask (RAG answer). Credentials come from the SDK's own resolution
+    # (ANTHROPIC_API_KEY or `ant auth login`), never from this class.
+    ask_model: str = "claude-haiku-5-5"
+    ask_max_tokens: int = 1500
+    ask_top_k: int = 4
+    audit_log_path: Path = ROOT / "ask_audit.jsonl"
+
 
 settings = Settings()
