@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-09",
+  "updated_at": "2026-12-10",
   "files": {
     "es": {
       "RVR1960": {
@@ -72,9 +72,11 @@
       "LSG1910": {
         "2025": "2026-08-17",
         "2026": "2026-11-07",
+        "2027": "2026-12-10",
         "files": {
           "2025": "Devocional_year_2025_fr_LSG1910.json",
-          "2026": "Devocional_year_2026_fr_LSG1910.json"
+          "2026": "Devocional_year_2026_fr_LSG1910.json",
+          "2027": "Devocional_year_2027_fr_LSG1910.json"
         }
       },
       "TOB": {
