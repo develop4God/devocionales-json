@@ -1,7 +1,7 @@
 {
   "model": "BAAI/bge-m3",
-  "index_version": "e7b10dc9ffcf6ddb",
-  "embedded_entries": 14600,
+  "index_version": "e429e9fc65b76144",
+  "embedded_entries": 18260,
   "ks": [
     1,
     3,
@@ -11,15 +11,15 @@
   "overall": {
     "queries": 60,
     "topics": 30,
-    "hit@1": 0.5833,
+    "hit@1": 0.5667,
     "topic_hit@1": 0.7667,
-    "hit@3": 0.75,
-    "topic_hit@3": 0.8667,
-    "hit@5": 0.8,
-    "topic_hit@5": 0.9,
+    "hit@3": 0.7167,
+    "topic_hit@3": 0.8333,
+    "hit@5": 0.7667,
+    "topic_hit@5": 0.8333,
     "hit@10": 0.8667,
     "topic_hit@10": 0.9,
-    "mrr": 0.6828
+    "mrr": 0.6562
   },
   "by_language": {
     "ar": {
@@ -27,26 +27,26 @@
       "topics": 3,
       "hit@1": 0.5,
       "topic_hit@1": 0.6667,
-      "hit@3": 0.6667,
-      "topic_hit@3": 1.0,
-      "hit@5": 0.6667,
-      "topic_hit@5": 1.0,
+      "hit@3": 0.5,
+      "topic_hit@3": 0.6667,
+      "hit@5": 0.5,
+      "topic_hit@5": 0.6667,
       "hit@10": 0.8333,
       "topic_hit@10": 1.0,
-      "mrr": 0.6111
+      "mrr": 0.5486
     },
     "de": {
       "queries": 6,
       "topics": 3,
-      "hit@1": 0.5,
+      "hit@1": 0.3333,
       "topic_hit@1": 0.6667,
-      "hit@3": 0.6667,
+      "hit@3": 0.5,
       "topic_hit@3": 0.6667,
       "hit@5": 0.6667,
       "topic_hit@5": 0.6667,
       "hit@10": 0.6667,
       "topic_hit@10": 0.6667,
-      "mrr": 0.5556
+      "mrr": 0.4222
     },
     "en": {
       "queries": 8,
@@ -55,11 +55,11 @@
       "topic_hit@1": 0.75,
       "hit@3": 0.625,
       "topic_hit@3": 0.75,
-      "hit@5": 0.75,
-      "topic_hit@5": 1.0,
+      "hit@5": 0.625,
+      "topic_hit@5": 0.75,
       "hit@10": 1.0,
       "topic_hit@10": 1.0,
-      "mrr": 0.6887
+      "mrr": 0.6776
     },
     "es": {
       "queries": 6,
@@ -72,7 +72,7 @@
       "topic_hit@5": 1.0,
       "hit@10": 1.0,
       "topic_hit@10": 1.0,
-      "mrr": 0.75
+      "mrr": 0.7222
     },
     "fil": {
       "queries": 6,
@@ -137,7 +137,7 @@
       "topic_hit@5": 1.0,
       "hit@10": 1.0,
       "topic_hit@10": 1.0,
-      "mrr": 0.9167
+      "mrr": 0.8889
     },
     "zh": {
       "queries": 6,
