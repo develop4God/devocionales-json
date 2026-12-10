@@ -205,11 +205,8 @@ class ManifestParityTests(unittest.TestCase):
         empty = [m["id"] for m in self.manifest if not (self.store.get(m["id"], m["language"]) or {}).get("versiculo")]
         self.assertEqual(empty, [])
 
-    # Known gap, not a store bug: the corpus (18,144 devotionals) is ahead of the committed
-    # manifest (14,600 embedded), e.g. 2027 es/pt NVI. This is the stale-manifest guard; it
-    # flips to "unexpected success" once the corpus is re-embedded, at which point remove
-    # this decorator so any future drift fails loudly.
-    @unittest.expectedFailure
+    # Stale-manifest guard: every devotional in the corpus must be embedded. Fails loudly
+    # when new content lands without a re-embed.
     def test_store_has_no_keys_absent_from_manifest(self):
         manifest_keys = {(m["language"], m["id"]) for m in self.manifest}
         orphans = [k for k in self.store.entry_keys() if k not in manifest_keys]
