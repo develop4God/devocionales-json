@@ -27,6 +27,10 @@ class AskUnavailableError(RuntimeError):
     """The model service could not answer (network, rate limit, server error)."""
 
 
+class AskInputError(ValueError):
+    """The caller's request is invalid; any other ValueError is a server fault."""
+
+
 def _is_missing_credentials(error):
     # The SDK raises a bare TypeError, not an APIError, when no credentials are configured.
     return isinstance(error, TypeError) and "authentication method" in str(error)
@@ -119,9 +123,12 @@ class AskService:
         }
 
         if dry_run:
-            counted = self.client.messages.count_tokens(
-                model=request["model"], system=request["system"], messages=request["messages"]
-            )
+            try:
+                counted = self.client.messages.count_tokens(
+                    model=request["model"], system=request["system"], messages=request["messages"]
+                )
+            except (anthropic.APIError, TypeError) as error:
+                raise self._unavailable(error, query, base, dry_run=True) from error
             estimate = {
                 "input_tokens": counted.input_tokens,
                 "max_output_tokens": request["max_tokens"],
@@ -144,35 +151,45 @@ class AskService:
         try:
             try:
                 response = self.client.messages.create(
-                    **request, output_config={"format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}}
+                    **request,
+                    # Thinking counts toward max_tokens, so keep it short enough to leave room for the answer.
+                    output_config={"effort": "low", "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
                 )
             except (anthropic.APIError, TypeError) as error:
-                if isinstance(error, TypeError) and not _is_missing_credentials(error):
-                    raise
-                self.audit.record(
-                    status="error",
-                    error=type(error).__name__,
-                    model=self.settings.ask_model,
-                    language=language,
-                    query_fingerprint=self._fingerprint(query),
-                    retrieved_ids=[s["id"] for s in sources],
-                    dry_run=False,
-                )
-                raise AskUnavailableError(f"model call failed: {type(error).__name__}") from error
+                # A timed-out request may still have been billed, so count the worst case.
+                cost = worst_case if isinstance(error, anthropic.APITimeoutError) else None
+                raise self._unavailable(error, query, base, cost=cost) from error
 
             return self._interpret(query, base, response)
         finally:
-            self._release(worst_case)  # real spend, if any, was recorded by _finish
+            self._release(worst_case)  # real spend, if any, was recorded before this
+
+    def _unavailable(self, error, query, base, dry_run=False, cost=None):
+        """Audit a failed model call and return the error to raise; unrelated TypeErrors propagate."""
+        if isinstance(error, TypeError) and not _is_missing_credentials(error):
+            raise error
+        self._add_spend(cost)
+        self.audit.record(
+            status="error",
+            error=type(error).__name__,
+            model=base["model"],
+            language=base["language"],
+            query_fingerprint=self._fingerprint(query),
+            retrieved_ids=[s["id"] for s in base["sources"]],
+            dry_run=dry_run,
+            cost_usd=cost,
+        )
+        return AskUnavailableError(f"model call failed: {type(error).__name__}")
 
     def _validate(self, query, language, top_k):
         if not query or not query.strip():
-            raise ValueError("query must not be blank")
+            raise AskInputError("query must not be blank")
         if len(query) > MAX_QUERY_CHARS:
-            raise ValueError(f"query is longer than {MAX_QUERY_CHARS} characters")
+            raise AskInputError(f"query is longer than {MAX_QUERY_CHARS} characters")
         if language not in self.index.languages:
-            raise ValueError(f"unknown language {language!r}; expected one of {self.index.languages}")
+            raise AskInputError(f"unknown language {language!r}; expected one of {self.index.languages}")
         if not 1 <= top_k <= MAX_TOP_K:
-            raise ValueError(f"top_k must be between 1 and {MAX_TOP_K}")
+            raise AskInputError(f"top_k must be between 1 and {MAX_TOP_K}")
 
     def _interpret(self, query, base, response):
         usage = {"input_tokens": response.usage.input_tokens, "output_tokens": response.usage.output_tokens}
@@ -206,7 +223,7 @@ class AskService:
             "status": status,
             "answer": "",
             "citations": [],
-            "urgent_support": False,
+            "urgent_support": None,  # unknown unless the model judged it
             "usage": usage,
             "cost_usd": estimate_cost(base["model"], **usage) if usage else None,
             "request_id": None,

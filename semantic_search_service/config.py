@@ -22,7 +22,7 @@ class Settings(BaseSettings):
     # (ANTHROPIC_API_KEY or `ant auth login`), never from this class.
     ask_model: str = "claude-haiku-5-5"
     ask_max_tokens: int = 1500
-    ask_top_k: int = 4
+    ask_top_k: int = Field(default=4, ge=1, le=10)
     audit_log_path: Path = ROOT / "ask_audit.jsonl"
 
     # /ask spends money, so it is off unless enabled, needs a bearer token, and stops at a daily cap.

@@ -37,15 +37,16 @@ class AuditLog:
             return 0.0
         today = datetime.now(UTC).date().isoformat()
         total = 0.0
-        for raw in self.path.read_text(encoding="utf-8").splitlines():
+        for raw in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
             try:
                 record = json.loads(raw)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(record, dict):
+                continue
             cost = record.get("cost_usd")
             if (
-                isinstance(record, dict)
-                and str(record.get("timestamp", "")).startswith(today)
+                str(record.get("timestamp", "")).startswith(today)
                 and not record.get("dry_run")
                 and isinstance(cost, int | float)
             ):

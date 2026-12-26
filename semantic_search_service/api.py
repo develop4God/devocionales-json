@@ -9,6 +9,8 @@ Run locally:
 SEMANTIC_SEARCH_ASK_API_TOKEN (sent as "Authorization: Bearer <token>"), stops at
 SEMANTIC_SEARCH_ASK_DAILY_BUDGET_USD, and writes a keyed audit fingerprint only when
 SEMANTIC_SEARCH_AUDIT_HMAC_KEY is set. Put per-client rate limiting at the reverse proxy.
+The daily budget is tracked per process and reseeded from the audit log, so run /ask with a
+single worker and keep the audit log on persistent storage.
 
 Endpoints:
     POST /ask           {"query": str, "language": str, "top_k": 1..10, "dry_run": bool}
@@ -23,6 +25,7 @@ Endpoints:
 """
 
 import hmac
+import threading
 from contextlib import asynccontextmanager
 
 import anthropic
@@ -32,6 +35,7 @@ from pydantic import BaseModel, Field, field_validator
 from semantic_search_service.ask import (
     MAX_QUERY_CHARS,
     MAX_TOP_K,
+    AskInputError,
     AskService,
     AskUnavailableError,
 )
@@ -57,6 +61,7 @@ app = FastAPI(title="Devocionales Semantic Search", lifespan=lifespan)
 _index = None
 _store = None
 _ask_service = None
+_ask_service_lock = threading.Lock()
 
 
 def get_index():
@@ -85,15 +90,17 @@ def get_ask_service():
     (ANTHROPIC_API_KEY or `ant auth login`) and is built lazily, so the rest of
     the API works without them."""
     global _ask_service
-    if _ask_service is None:
-        _ask_service = AskService(
-            index=get_index(),
-            store=get_store(),
-            client=anthropic.Anthropic(),
-            embed_fn=embed,
-            settings=settings,
-            audit=AuditLog(settings.audit_log_path),
-        )
+    with _ask_service_lock:  # two instances would mean two budget ledgers
+        if _ask_service is None:
+            _ask_service = AskService(
+                index=get_index(),
+                store=get_store(),
+                # No retries: one budget reservation must cover one billable call.
+                client=anthropic.Anthropic(max_retries=0),
+                embed_fn=embed,
+                settings=settings,
+                audit=AuditLog(settings.audit_log_path),
+            )
     return _ask_service
 
 
@@ -161,7 +168,7 @@ class AskResponse(BaseModel):
     answer: str
     citations: list[str]
     grounded: bool
-    urgent_support: bool
+    urgent_support: bool | None  # None: the model gave no usable answer
     sources: list[SearchResult]
     usage: dict | None
     cost_usd: float | None
@@ -183,7 +190,7 @@ def require_ask_access(authorization: str | None = Header(default=None)):
 def ask(request: AskRequest):
     try:
         return get_ask_service().ask(request.query, request.language, top_k=request.top_k, dry_run=request.dry_run)
-    except ValueError as error:
+    except AskInputError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     except AskUnavailableError as error:
         raise HTTPException(status_code=503, detail="answer service unavailable") from error

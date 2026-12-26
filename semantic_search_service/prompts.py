@@ -1,5 +1,7 @@
 """Prompt and output schema for the grounded devotional answer."""
 
+from html import escape
+
 LANGUAGE_NAMES = {
     "ar": "Arabic",
     "de": "German",
@@ -52,5 +54,5 @@ def build_user_prompt(query, passages, language):
     return (
         f"Reply in {language_name}.\n\n"
         f"Devotional passages:\n\n{body}\n\n"
-        f"<user_question>\n{query.strip()}\n</user_question>"
+        f"<user_question>\n{escape(query.strip(), quote=False)}\n</user_question>"
     )
