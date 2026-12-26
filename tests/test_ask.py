@@ -564,8 +564,55 @@ class AskApiTests(AskTestBase):
 class ReviewRegressionTests(AskTestBase):
     """One test per defect found in the PR #147 review."""
 
-    def _timeout(self):
-        return anthropic.APITimeoutError(request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"))
+    def _timeout(self, cause=httpx2.ReadTimeout):
+        error = anthropic.APITimeoutError(request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"))
+        error.__cause__ = cause("boom")
+        return error
+
+    def _status_error(self, status):
+        request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+        return anthropic.APIStatusError("nope", response=httpx2.Response(status, request=request), body=None)
+
+    def _flaky(self, *errors):
+        client = FakeClient()
+        create, queue = client.messages.create, list(errors)
+
+        def flaky(**kwargs):
+            if queue:
+                client.create_calls.append(kwargs)
+                raise queue.pop(0)
+            return create(**kwargs)
+
+        client.messages.create = flaky
+        return client
+
+    def test_overload_and_rate_limit_are_retried(self):
+        client = self._flaky(self._status_error(529), self._status_error(429))
+        with patch("semantic_search_service.ask.time.sleep"):
+            self.assertEqual(self.service(client).ask("hope", "es")["status"], "ok")
+        self.assertEqual(len(client.create_calls), 3)
+
+    def test_retries_are_bounded_and_bad_requests_are_not_retried(self):
+        for status, attempts in ((529, 3), (400, 1)):
+            with self.subTest(status=status), patch("semantic_search_service.ask.time.sleep"):
+                client = FakeClient(error=self._status_error(status))
+                with self.assertRaises(AskUnavailableError):
+                    self.service(client).ask("hope", "es")
+                self.assertEqual(len(client.create_calls), attempts)
+
+    def test_a_timeout_before_the_request_was_sent_costs_nothing(self):
+        for cause in (httpx2.ConnectTimeout, httpx2.PoolTimeout):
+            with self.subTest(cause=cause.__name__):
+                with self.assertRaises(AskUnavailableError):
+                    self.service(FakeClient(error=self._timeout(cause))).ask("hope", "es")
+                self.assertIsNone(self.audit_records()[-1]["cost_usd"])
+
+    def test_a_connection_dropped_after_sending_is_charged(self):
+        error = anthropic.APIConnectionError(request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"))
+        error.__cause__ = httpx2.RemoteProtocolError("server disconnected")
+        with self.assertRaises(AskUnavailableError):
+            self.service(FakeClient(error=error)).ask("hope", "es")
+        self.assertGreater(self.audit_records()[-1]["cost_usd"], 0)
 
     def test_audit_line_that_is_not_an_object_or_not_utf8_does_not_break_spend_reading(self):
         self.audit_path.write_bytes(b'5\n[]\n\xff\xfe\n')

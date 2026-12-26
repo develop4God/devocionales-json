@@ -9,6 +9,8 @@ Run locally:
 SEMANTIC_SEARCH_ASK_API_TOKEN (sent as "Authorization: Bearer <token>"), stops at
 SEMANTIC_SEARCH_ASK_DAILY_BUDGET_USD, and writes a keyed audit fingerprint only when
 SEMANTIC_SEARCH_AUDIT_HMAC_KEY is set. Put per-client rate limiting at the reverse proxy.
+urgent_support is null when the model gave no usable answer (dry_run, no_sources,
+refused, truncated, invalid_response): clients must not read null as "not urgent".
 The daily budget is tracked per process and reseeded from the audit log, so run /ask with a
 single worker and keep the audit log on persistent storage.
 
@@ -95,7 +97,7 @@ def get_ask_service():
             _ask_service = AskService(
                 index=get_index(),
                 store=get_store(),
-                # No retries: one budget reservation must cover one billable call.
+                # AskService retries only unbilled rejections, so one reservation covers one billable call.
                 client=anthropic.Anthropic(max_retries=0),
                 embed_fn=embed,
                 settings=settings,

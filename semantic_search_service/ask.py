@@ -5,12 +5,15 @@ network or the embedding model.
 """
 
 import threading
+import time
 from datetime import UTC, datetime
 
 import anthropic
+import httpx2
 from pydantic import BaseModel, ValidationError
 
 from semantic_search_service.audit import query_fingerprint
+from semantic_search_service.config import MAX_TOP_K
 from semantic_search_service.pricing import estimate_cost
 from semantic_search_service.prompts import (
     OUTPUT_SCHEMA,
@@ -19,7 +22,15 @@ from semantic_search_service.prompts import (
 )
 
 MAX_QUERY_CHARS = 2000
-MAX_TOP_K = 10
+MAX_ATTEMPTS = 3
+# Transport failures after the request left: the model may have run, so the call may be billed.
+_SENT_ERRORS = (
+    httpx2.ReadTimeout,
+    httpx2.WriteTimeout,
+    httpx2.ReadError,
+    httpx2.WriteError,
+    httpx2.RemoteProtocolError,
+)
 BACKFILL = 10  # extra hits fetched so ones dropped for missing content can be replaced
 
 
@@ -150,19 +161,28 @@ class AskService:
 
         try:
             try:
-                response = self.client.messages.create(
-                    **request,
-                    # Thinking counts toward max_tokens, so keep it short enough to leave room for the answer.
-                    output_config={"effort": "low", "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
-                )
+                response = self._create(request)
             except (anthropic.APIError, TypeError) as error:
-                # A timed-out request may still have been billed, so count the worst case.
-                cost = worst_case if isinstance(error, anthropic.APITimeoutError) else None
+                cost = worst_case if isinstance(error.__cause__, _SENT_ERRORS) else None
                 raise self._unavailable(error, query, base, cost=cost) from error
 
             return self._interpret(query, base, response)
         finally:
             self._release(worst_case)  # real spend, if any, was recorded before this
+
+    def _create(self, request):
+        """Call the model, retrying only explicit rejections (429, 5xx), which are not billed."""
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            try:
+                return self.client.messages.create(
+                    **request,
+                    # Thinking counts toward max_tokens, so keep it short enough to leave room for the answer.
+                    output_config={"effort": "low", "format": {"type": "json_schema", "schema": OUTPUT_SCHEMA}},
+                )
+            except anthropic.APIStatusError as error:
+                if attempt == MAX_ATTEMPTS or not (error.status_code == 429 or error.status_code >= 500):
+                    raise
+                time.sleep(0.5 * 2 ** (attempt - 1))
 
     def _unavailable(self, error, query, base, dry_run=False, cost=None):
         """Audit a failed model call and return the error to raise; unrelated TypeErrors propagate."""
