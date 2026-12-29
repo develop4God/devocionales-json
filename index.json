@@ -196,16 +196,20 @@
         "2026": "2026-10-08",
         "files": {
           "2025": "Devocional_year_2025_fil_MBB05.json",
-          "2026": "Devocional_year_2026_fil_MBB05.json"
-        }
+          "2026": "Devocional_year_2026_fil_MBB05.json",
+          "2027": "Devocional_year_2027_fil_MBB05.json"
+        },
+        "2027": "2026-12-29"
       },
       "ASND": {
         "2025": "2026-10-08",
         "2026": "2026-10-08",
         "files": {
           "2025": "Devocional_year_2025_fil_ASND.json",
-          "2026": "Devocional_year_2026_fil_ASND.json"
-        }
+          "2026": "Devocional_year_2026_fil_ASND.json",
+          "2027": "Devocional_year_2027_fil_ASND.json"
+        },
+        "2027": "2026-12-29"
       }
     }
   }
