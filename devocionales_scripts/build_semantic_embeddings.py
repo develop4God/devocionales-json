@@ -106,6 +106,55 @@ def load_entries(
     return entries
 
 
+def _row_key(entry):
+    return tuple(entry[field] for field in ("id", "language", "version", "date"))
+
+
+def merge_missing(manifest, blob, entries, encode):
+    """Update an index without re-encoding what it already holds.
+
+    Returns (manifest, blob) with rows for vanished entries dropped and rows for
+    new entries appended, or None when the index already matches the corpus.
+    encode maps a list of texts to a list of packed vectors, one per text.
+    """
+    size = len(blob) // len(manifest) if manifest else 0
+    if size * len(manifest) != len(blob) or size % 4:  # float32 vectors
+        raise ValueError("embeddings.bin and manifest.json are out of sync")
+
+    current = {_row_key(entry) for entry in entries}
+    indexed = {_row_key(row) for row in manifest}
+    kept = [i for i, row in enumerate(manifest) if _row_key(row) in current]
+    new = [entry for entry in entries if _row_key(entry) not in indexed]
+    if not new and len(kept) == len(manifest):
+        return None
+
+    vectors = [blob[i * size : (i + 1) * size] for i in kept]
+    if new:
+        vectors += encode([entry["text"] for entry in new])
+    rows = [manifest[i] for i in kept]
+    rows += [{f: e[f] for f in ("id", "language", "version", "date")} for e in new]
+    return rows, b"".join(vectors)
+
+
+def write_index(out_dir, manifest, blob):
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "embeddings.bin").write_bytes(blob)
+    (out_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def _encode_packed(model_spec, device, texts, batch_size):
+    model = SentenceTransformer(model_spec["name"], device=device, trust_remote_code=True)
+    vectors = model.encode(
+        [model_spec["passage_prefix"] + text for text in texts],
+        normalize_embeddings=True,
+        show_progress_bar=True,
+        batch_size=batch_size,
+    )
+    return [struct.pack(f"<{len(vector)}f", *vector) for vector in vectors]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exclude-reflexion", action="store_true")
@@ -128,6 +177,12 @@ def main():
         help="Strip Arabic harakat/tanwin/sukun/shadda/tatweel from Arabic entries before embedding.",
     )
     parser.add_argument("--out-dir", default=None)
+    parser.add_argument(
+        "--missing-only",
+        action="store_true",
+        help="Keep the existing vectors and encode only entries not yet in the index. "
+        "Edited text of an already-indexed entry is not re-encoded.",
+    )
     parser.add_argument("--model", default="bge-m3", choices=MODELS.keys())
     parser.add_argument(
         "--device",
@@ -138,6 +193,9 @@ def main():
     )
     parser.add_argument("--batch-size", type=int, default=64)
     args = parser.parse_args()
+
+    if args.missing_only and (args.languages or args.versions):
+        parser.error("--missing-only works on the whole corpus; drop --languages/--versions")
 
     out_dir = Path(args.out_dir) if args.out_dir else settings.data_dir
     languages = set(args.languages.split(",")) if args.languages else None
@@ -161,32 +219,26 @@ def main():
     )
     print(f"Loaded {len(entries)} devotional entries")
 
-    model = SentenceTransformer(model_spec["name"], device=device, trust_remote_code=True)
-    passages = [model_spec["passage_prefix"] + e["text"] for e in entries]
-    vectors = model.encode(
-        passages,
-        normalize_embeddings=True,
-        show_progress_bar=True,
-        batch_size=args.batch_size,
-    )
+    def encode(texts):
+        return _encode_packed(model_spec, device, texts, args.batch_size)
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.missing_only:
+        result = merge_missing(
+            json.loads((out_dir / "manifest.json").read_text(encoding="utf-8")),
+            (out_dir / "embeddings.bin").read_bytes(),
+            entries,
+            encode,
+        )
+        if result is None:
+            print("Index already covers every entry")
+            return
+        manifest, blob = result
+    else:
+        manifest = [{f: e[f] for f in ("id", "language", "version", "date")} for e in entries]
+        blob = b"".join(encode([e["text"] for e in entries]))
 
-    bin_path = out_dir / "embeddings.bin"
-    with open(bin_path, "wb") as f:
-        f.writelines(struct.pack(f"<{len(vector)}f", *vector) for vector in vectors)
-
-    manifest_path = out_dir / "manifest.json"
-    manifest = [
-        {"id": e["id"], "language": e["language"], "version": e["version"], "date": e["date"]}
-        for e in entries
-    ]
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
-
-    print(f"Wrote {len(entries)} vectors ({vectors.shape[1]}-dim) to {bin_path}")
-    print(f"Wrote manifest to {manifest_path}")
+    write_index(out_dir, manifest, blob)
+    print(f"Wrote {len(manifest)} vectors to {out_dir}")
 
 
 if __name__ == "__main__":
