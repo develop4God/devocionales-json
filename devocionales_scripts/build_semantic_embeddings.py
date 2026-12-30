@@ -58,7 +58,12 @@ MODEL_NAME = "intfloat/multilingual-e5-small"
 # only tying it at ~4x the embedding cost.
 MODELS = {
     "e5-small": {"name": "intfloat/multilingual-e5-small", "passage_prefix": "passage: "},
-    "bge-m3": {"name": "BAAI/bge-m3", "passage_prefix": ""},
+    "bge-m3": {
+        "name": "BAAI/bge-m3",
+        "passage_prefix": "",
+        # Pinned: CI loads this model in a job that can push to the repository
+        "revision": "5617a9f61b028005a4858fdac845db406aefb181",
+    },
 }
 
 # Arabic combining marks (harakat/tanwin/sukun/shadda/quranic annotation
@@ -145,7 +150,9 @@ def write_index(out_dir, manifest, blob):
 
 
 def _encode_packed(model_spec, device, texts, batch_size):
-    model = SentenceTransformer(model_spec["name"], device=device, trust_remote_code=True)
+    model = SentenceTransformer(
+        model_spec["name"], device=device, revision=model_spec.get("revision")
+    )
     vectors = model.encode(
         [model_spec["passage_prefix"] + text for text in texts],
         normalize_embeddings=True,
