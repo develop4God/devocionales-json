@@ -34,9 +34,9 @@ Generated biblical content consumed by the [devocional_nuevo](https://github.com
 | hi | HERV, HIOV | 6 | 2,192 |
 | ja | リビングバイブル, 新改訳2003 | 4 | 1,460 |
 | pt | ARC, NVI | 6 | 2,192 |
-| zh | 和合本1919, 新译本 | 4 | 1,460 |
+| zh | 和合本1919, 新译本 | 6 | 2,192 |
 
-**Total: 55 files · 20,090 entries · 10 languages · 20 Bible versions**
+**Total: 57 files · 20,822 entries · 10 languages · 20 Bible versions**
 <!-- /README-STATS:devocionales -->
 
 ### ✨ Discovery & Encounters
